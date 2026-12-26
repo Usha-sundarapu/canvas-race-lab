@@ -1,282 +1,439 @@
 # Canvas Race Lab — Visual State Resilience & Race Diagnostics
 
 **Frugal Testing AI-Native Software Engineer Intern Assessment — Q1 (15 Marks)**  
-*Dynamic HTML5 Canvas State Drifts & Asynchronous Race Interceptions*
+*Dynamic HTML5 Canvas State Drift, Asynchronous WebSocket Interception, and Fault-Injection Testing*
 
----
+> Canvas Race Lab is a local, reproducible engineering test harness for studying how browser automation behaves when a Canvas interface receives delayed, stale, drifting, or corrupted asynchronous state updates. It combines real WebSocket traffic, controlled fault injection, browser-side pixel evidence, guarded mouse interactions, recovery logic, and diagnostic reports.
 
-## 1. Project Purpose
+## Table of Contents
+- [Project Overview](#1-project-overview)
+- [Problem and Motivation](#2-problem-and-motivation)
+- [Goals and Approach](#3-goals-and-engineering-approach)
+- [Architecture](#4-system-architecture)
+- [End-to-End Workflow](#5-end-to-end-workflow)
+- [Components](#6-main-components)
+- [WebSocket Interception](#7-websocket-interception-and-fault-injection)
+- [Fibonacci Jitter](#8-fibonacci-jitter-model)
+- [Pixel Detection](#9-pixel-based-visual-state-detection)
+- [Coordinates and Drift](#10-coordinate-mapping-and-drift-recovery)
+- [Race Timing](#11-race-action-timing-validation)
+- [Circuit Breaker](#12-circuit-breaker-and-recovery)
+- [Corrupted State Validation](#13-corrupted-state-validation-boundary)
+- [Scenarios](#14-fault-injection-scenarios)
+- [Technology Stack](#15-technology-stack)
+- [Setup](#16-installation-and-setup)
+- [Run](#17-run-the-testbed-demo-and-tests)
+- [Results](#18-verified-results-and-evidence)
+- [Limitations](#19-limitations-and-design-trade-offs)
+- [Walkthrough](#20-walkthrough-video-checklist)
+- [Conclusion](#21-conclusion)
 
-**Canvas Race Lab** is a localized, reproducible fault-injection and visual-state resilience harness built to validate asynchronous automation against an HTML5 `<canvas>` driven by real-time WebSocket messages.
+## 1. Project Overview
 
-It demonstrates:
-1. Pixel-accurate state detection using browser-side `requestAnimationFrame` + `getImageData()` (no DOM locators for the target object).
-2. Live WebSocket traffic interception using Playwright's native `page.route_web_socket()` with a dynamically scaling Fibonacci jitter model (`1000 ms → 8000 ms` cap).
-3. Chained race-condition interactions (`Hover → Drag 15 px X-axis → Click`) with monotonic-clock timing telemetry (`30–100 ms` window evaluation).
-4. Drift detection, stale-frame protection, and a `CLOSED / OPEN / HALF_OPEN` circuit breaker with dynamic coordinate-offset recalibration.
-5. Corrupted mathematical state injection (`"1e+7"`, raw `1e+7`, fractional balances, `NaN`, `Infinity`, malformed JSON) traversing the real intercepted WebSocket stream into a strict frontend exception boundary.
-6. Automated machine-readable JSON and human-readable Markdown engineering evidence reports across 7 reproducible scenarios.
+Canvas Race Lab is a localized fault-injection and visual-state resilience harness built to test asynchronous browser automation against an HTML5 `<canvas>` whose visual state is driven by WebSocket messages.
 
-### Why a Custom Localized Testbed?
+The target is rendered inside Canvas rather than represented by a dedicated DOM element. Therefore, the automation does not use a target button, overlay, or locator to decide that the object is ready. Instead, it examines rendered RGBA pixels, detects the expected visual transition, calculates the target location from the active pixel region, and then performs a measured mouse interaction.
 
-A production website cannot guarantee deterministic gray-to-active transitions, reproducible pixel drift, frozen stale frames, or safe injection of malformed financial/mathematical payloads over live WebSockets. A localized HTTP + WebSocket testbed keeps every byte of traffic, pixel transition, and error boundary controllable, repeatable, isolated (ephemeral local ports), and safe for automated grading.
+The harness can also delay, modify, drop, or inject WebSocket frames. This allows the same local application to reproduce timing and state problems repeatedly instead of depending on unpredictable production traffic.
 
----
+### Core capabilities
 
-## 2. Architecture & Module Responsibilities
+1. Pixel-state detection using browser-side `requestAnimationFrame()` and `getImageData()`.
+2. Playwright WebSocket interception with Fibonacci delivery delays beginning at 1,000 ms and capped at 8,000 ms.
+3. A controlled **Hover → Drag 15 px along X → Click** sequence with monotonic-clock timing telemetry.
+4. Coordinate drift detection, stale-frame protection, dynamic offset recalibration, and a `CLOSED / OPEN / HALF_OPEN` circuit breaker.
+5. Corrupted mathematical payload injection through the intercepted WebSocket stream and strict frontend validation.
+6. Seven reproducible scenarios with JSON and Markdown diagnostic evidence.
+
+## 2. Problem and Motivation
+
+Canvas-based interfaces can be challenging to automate reliably. A target may exist only as rendered pixels, not as an independently addressable DOM element. Its appearance and location may depend on asynchronous server messages, browser repaint timing, delayed updates, or changing coordinates.
+
+A test that waits a fixed amount of time or clicks a previously observed coordinate can act on an outdated state. Delayed messages can keep the UI loading; stale frames can make old state appear current; coordinate drift can move the target; and malformed data can cause invalid state changes if the frontend boundary is weak.
+
+These conditions create a race between **message delivery, frontend validation, rendering, visual verification, and interaction**.
+
+### Why a custom local testbed?
+
+A production website cannot guarantee deterministic gray-to-active transitions, repeatable pixel drift, frozen stale frames, or safe injection of malformed mathematical payloads. The local HTTP and WebSocket testbed keeps the traffic, state transitions, pixel conditions, and error boundary controllable, repeatable, isolated, and suitable for automated grading.
+
+The project is a controlled experiment harness. It does not claim that every production browser or website behaves identically.
+
+## 3. Goals and Engineering Approach
+
+The design follows these principles:
+
+- **Observe actual rendered state:** pixel evidence, rather than elapsed time or DOM presence, is used to identify readiness.
+- **Reproduce asynchronous faults:** frames can be delayed, changed, dropped, or injected.
+- **Make interactions measurable:** mouse actions and timing boundaries are recorded with a monotonic clock.
+- **Block unsafe retries:** drift, stale frames, unexpected colors, and timeouts can open a circuit breaker.
+- **Recover explicitly:** a fresh visual probe can recalibrate coordinates before actions resume.
+- **Reject invalid data at the boundary:** malformed mathematical payloads should not mutate accepted frontend state.
+- **Keep evidence inspectable:** scenario outcomes, timelines, and metrics are reported in JSON and Markdown.
+
+## 4. System Architecture
+
+![Canvas Race Lab system architecture](docs/architecture.png)
+
+### Architecture layers
+
+**Scenario and automation layer**
+- `tests/` and `run_demo.py` select scenarios, start fixtures, drive the browser, and assert expected behavior.
+- Playwright launches Chromium and registers `page.route_web_socket()` to intercept the page's WebSocket connection.
+
+**Local testbed and transport layer**
+- `testbed/server.py` launches the local HTTP page and WebSocket service.
+- `testbed/websocket_server.py` emits state frames and receives client acknowledgements.
+- The WebSocket interceptor controls delivery by delaying, modifying, dropping, or injecting messages.
+
+**Browser state and visual evidence layer**
+- `testbed/canvas.js` receives messages, renders accepted state on Canvas, and records pointer telemetry.
+- `testbed/state_validator.js` checks raw and parsed data before accepted state changes.
+- `src/pixel_detector.py` samples Canvas pixels using `requestAnimationFrame()` and `getImageData()`.
+
+**Safety, recovery, and diagnostics layer**
+- `src/coordinate_engine.py` calculates centroids and drift.
+- `src/race_controller.py` performs the timed mouse interaction.
+- `src/circuit_breaker.py` blocks unsafe actions and manages recovery probes.
+- `src/diagnostics.py` records the VisualStateTimeline and generates reports.
+
+### WebSocket message path
 
 ```text
-Q1_Canvas_Race_Test/
-├── testbed/
-│   ├── index.html                  # Localized HTML5 Canvas UI (no DOM target locators)
-│   ├── canvas.js                   # WebSocket client, Canvas 2D renderer, pointer telemetry
-│   ├── state_validator.js          # Strict math validator & StateValidationError boundary
-│   ├── websocket_server.py         # Real asyncio WebSocket server (websockets 17.4)
-│   └── server.py                   # Combined local HTTP + WS testbed launcher
-├── src/
-│   ├── diagnostics.py              # VisualStateTimeline + JSON/Markdown report generator
-│   ├── fibonacci_jitter.py         # Fibonacci delay model (1000 ms base, 8000 ms cap)
-│   ├── websocket_interceptor.py    # Playwright route_web_socket() interceptor
-│   ├── pixel_detector.py           # Browser requestAnimationFrame pixel detection engine
-│   ├── coordinate_engine.py        # Pixel-evidence drift measurement & offset tracking
-│   ├── circuit_breaker.py          # CLOSED / OPEN / HALF_OPEN guard & recovery controller
-│   ├── race_controller.py          # Hover -> Drag 15 px X -> Click + perf_counter_ns timing
-│   ├── corrupted_state_injector.py # Corrupted payload cases & silent-corruption verifier
-│   └── scenarios.py                # 7 reproducible fault-injection scenarios
-├── tests/
-│   ├── conftest.py                 # Isolated local server + Chromium + interceptor fixture
-│   ├── test_fibonacci_jitter.py    # Unit tests for Fibonacci progression & 8000 ms cap
-│   ├── test_websocket_interception.py # Live WS delay, modification & injection tests
-│   ├── test_pixel_detection.py     # Gray/active, coordinates, stale, unexpected, timeout
-│   ├── test_race_timing.py         # Exact 15 px X drag + timing violation exception tests
-│   ├── test_circuit_breaker.py     # State transitions, recovery & retry exhaustion
-│   ├── test_coordinate_drift.py    # Unit + browser drift detection & offset recalibration
-│   ├── test_corrupted_state.py     # Intercepted WS injection & silent-corruption detection
-│   ├── test_end_to_end.py          # Full 7-scenario run + JSON/MD report assertions
-│   └── test_canvas_race.py         # Core smoke suite (normal flow + corrupted injection)
-├── run_demo.py                     # CLI demo runner producing reports/execution_report.*
-├── requirements.txt                # Pinned Python dependencies
-└── .gitignore                      # Ignores venv, caches, and generated reports
+Local WebSocket server
+      │ sends state frame
+      ▼
+Playwright route_web_socket interceptor
+      │ delay / modify / drop / inject
+      ▼
+Canvas client receives frame
+      │
+      ▼
+Raw payload preflight + strict state validator
+      ├── valid ──► accepted state update ──► Canvas rendering
+      └── invalid ─► structured error banner + WebSocket acknowledgement
+
+Canvas pixels ─► pixel detector ─► coordinate mapping / drift check
+                                      │
+                              circuit breaker decision
+                                      │
+                      Hover → Drag 15 px X → Click
+                                      │
+                       assertions + timeline + reports
 ```
 
----
+## 5. End-to-End Workflow
 
-## 3. How WebSocket Streaming Works
+1. **Scenario selection:** the runner chooses normal flow or a fault such as jitter, drift, stale state, delayed repaint, corrupted math, or a combined fault.
+2. **Local startup:** HTTP and WebSocket services start on local ports, and Playwright prepares Chromium with the WebSocket route handler.
+3. **Frame generation:** the server emits JSON state frames describing Canvas state, frame sequence, balance, target coordinates, color, and scenario.
+4. **Fault control:** the interceptor forwards a frame normally or delays, modifies, drops, or injects it according to the scenario.
+5. **Frontend validation:** the Canvas client checks the incoming payload before mutating accepted state. Invalid payloads are rejected and acknowledged.
+6. **Rendering:** accepted state is drawn to the HTML5 Canvas through the browser rendering loop.
+7. **Pixel verification:** the detector checks whether the visual target is loading, active, stale, unexpected, or unavailable.
+8. **Coordinate safety:** the coordinate engine derives the target centroid and compares drift against the configured baseline and offset.
+9. **Guarded interaction:** the circuit breaker decides whether the controller may perform the required mouse sequence.
+10. **Recovery:** unsafe conditions block interaction. A recovery probe may revalidate fresh pixels and recalibrate offsets.
+11. **Evidence:** assertions and diagnostics record outcomes, timing, drift, state transitions, validation errors, and reports.
 
-- `testbed/websocket_server.py` runs a real `websockets.asyncio.server` instance streaming JSON frames (`type: "canvas_state"`): `state` (`loading` / `active`), `frame_id`, `seq`, integer `balance`, `server_timestamp_ms`, `target` (`x`, `y`, `radius`, `color`, `label`), `scenario`, and `stale_hint`.
-- `testbed/canvas.js` connects to `ws://127.0.0.1:<ws_port>/ws`, passes every incoming frame through `CanvasStateValidator.safeValidateBoundary()` **before** mutating state, and renders the target strictly on `<canvas width="800" height="480">` inside a continuous `requestAnimationFrame` loop.
-- No DOM button, overlay, or locator represents the target object. All interactions are verified via Canvas pointer event listeners (`pointermove`, `pointerdown`, `pointerup`, `click`) which also echo `interaction_event` and `validation_error` acknowledgements back over the WebSocket.
-- `CanvasWebSocketServer.client_connected` is awaited alongside the interceptor's `connected` event so broadcasts never race ahead of the WebSocket handshake.
+## 6. Main Components
 
----
+| File / module | Responsibility |
+|---|---|
+| `testbed/server.py` | Starts local HTTP and WebSocket testbed services |
+| `testbed/websocket_server.py` | Async WebSocket server, state frames, acknowledgements |
+| `testbed/canvas.js` | WebSocket client, Canvas renderer, pointer telemetry |
+| `testbed/state_validator.js` | Raw payload preflight, strict math validation, exception boundary |
+| `src/websocket_interceptor.py` | Playwright WebSocket routing, delay, modification, drop, injection |
+| `src/fibonacci_jitter.py` | Fibonacci delay progression and optional bounded jitter |
+| `src/pixel_detector.py` | rAF pixel detection, stale and unexpected state checks |
+| `src/coordinate_engine.py` | Pixel centroid conversion, drift measurement, offset tracking |
+| `src/race_controller.py` | Hover, 15 px X drag, click, timing metrics |
+| `src/circuit_breaker.py` | CLOSED / OPEN / HALF_OPEN action guard and recovery |
+| `src/corrupted_state_injector.py` | Corrupted payload cases and silent-corruption verification |
+| `src/scenarios.py` | Seven reproducible fault-injection scenarios |
+| `src/diagnostics.py` | VisualStateTimeline and JSON/Markdown report generation |
+| `run_demo.py` | CLI scenario runner and report generation |
+| `tests/` | Unit, browser integration, timing, recovery, and end-to-end assertions |
 
-## 4. WebSocket Interception & Technical Limitations
+## 7. WebSocket Interception and Fault Injection
 
-- **Mechanism:** Playwright **1.66.1** native `Page.route_web_socket(url_pattern, handler)` paired with `WebSocketRoute.connect_to_server()` (Async API).
-- **Important distinction:** Ordinary `page.route()` only intercepts HTTP/HTTPS requests and does **not** intercept WebSocket frames. This project explicitly uses `route_web_socket()`, which has been verified directly on the installed Playwright 1.66.1 runtime.
-- **Non-blocking delays:** Delayed deliveries are scheduled via `asyncio.create_task()` + `await asyncio.sleep(delay_ms / 1000.0)` inside the asyncio event loop. This keeps Chromium's `requestAnimationFrame` rendering loop responsive while incoming frames are held back, so the gray loading state genuinely persists on screen during jitter delays.
-- **Capabilities:**
-  - Delay incoming server-to-client messages dynamically via `FibonacciJitter`.
-  - Modify payloads in flight (e.g., rewrite coordinates or fields).
-  - Drop messages by returning `None` from the modifier hook.
-  - Inject synthetic raw strings directly into the active client WebSocket stream (`inject_to_client()`).
-  - Observe and record client-to-server `validation_error` acknowledgements.
-- **Limitation:** Playwright's `route_web_socket()` intercepts WebSocket connections created inside the instrumented `Page` context; it does not act as a system-wide network proxy for external processes.
+### Mechanism
 
----
+The project uses Playwright **1.66.1** `Page.route_web_socket(url_pattern, handler)` with `WebSocketRoute.connect_to_server()` in the asynchronous API.
 
-## 5. Fibonacci Jitter Model (1000 ms Start, 8000 ms Cap)
+Ordinary `page.route()` handles HTTP/HTTPS requests and does not intercept WebSocket frames. The WebSocket-specific route is used to control the connection created by the instrumented Chromium page.
 
-Implemented in [src/fibonacci_jitter.py](file:///C:/Users/Bindu/Desktop/Q1_Canvas_Race_Test/src/fibonacci_jitter.py):
+### Capabilities
 
-$$
-F(0) = 1000,\quad F(1) = 1000,\quad F(n) = \min\!\big(8000,\; F(n-1) + F(n-2)\big)
-$$
+- Dynamically delay incoming server-to-client frames.
+- Modify payload fields in flight, such as coordinates or state values.
+- Drop messages through the modifier hook.
+- Inject synthetic raw strings into the active client WebSocket stream.
+- Observe client-to-server `validation_error` acknowledgements.
+- Schedule delayed deliveries using asyncio tasks so Chromium's rendering loop remains responsive while frames are held.
 
-Deterministic sequence (`jitter_ratio=0.0`):
+### Scope limitation
+
+`route_web_socket()` intercepts connections opened inside the instrumented Playwright page context. It is not a system-wide proxy for external processes or applications.
+
+## 8. Fibonacci Jitter Model
+
+The delay starts at 1,000 ms, grows using a Fibonacci progression, and is capped at 8,000 ms:
+
+\[
+F(0)=1000,\quad F(1)=1000,\quad F(n)=\min(8000,\;F(n-1)+F(n-2))
+\]
+
+With `jitter_ratio=0.0`, the sequence is:
 
 ```text
 1000, 1000, 2000, 3000, 5000, 8000, 8000, 8000, ...
 ```
 
-- Every step logs `sequence_index`, `raw_fibonacci_ms`, `capped_base_ms`, `applied_delay_ms`, and `capped`.
-- Optional bounded symmetric jitter (`0.0 <= jitter_ratio <= 0.5`) is supported and strictly clamped to `[0, 8000]` so the 8000 ms ceiling is never violated.
+Each step records sequence index, raw Fibonacci delay, capped base delay, applied delay, and whether the cap was reached. Optional symmetric jitter is supported for `0.0 <= jitter_ratio <= 0.5`, with the final delay clamped to `[0, 8000]` ms.
 
----
+This lets the harness increase message delivery latency while checking that automation responds to visual evidence instead of relying on a fixed wait.
 
-## 6. Pixel Detection Engine (`requestAnimationFrame`)
+## 9. Pixel-Based Visual State Detection
 
-Implemented in [src/pixel_detector.py](file:///C:/Users/Bindu/Desktop/Q1_Canvas_Race_Test/src/pixel_detector.py):
+The detector executes browser-side JavaScript using `window.requestAnimationFrame()` and inspects RGBA pixels with `CanvasRenderingContext2D.getImageData()`.
 
-- Executes browser-side JavaScript that loops via `window.requestAnimationFrame()` and inspects real RGBA pixels via `CanvasRenderingContext2D.getImageData()`.
-- Avoids DOM visibility polling, target bounding-box checks, and static sleeps.
-- **Configurable thresholds (`PixelThresholds`):**
-  - **Gray loading state:** low chroma `max(R,G,B) - min(R,G,B) <= 34` and luminance `90 <= Y <= 210` (filters out the dark `#11161f` background).
-  - **Active colored state:** `chroma >= 80`, `G >= 120`, and `G - R >= 40` (matches the active emerald/teal target `#00d4a8`).
-  - **Minimum cluster size:** `min_pixel_count = 180` sampled pixels at `sample_step = 2`.
-- **Formula-based confidence (not fabricated):**
-  `confidence = 0.5 * clamp((avgChroma - active_min_chroma) / 100, 0, 1) + 0.5 * clamp(activeCount / (2 * min_pixel_count), 0, 1)`
-- **Safety guards:** Detects stale frames (FNV-1a subsampled RGBA pixel hash unchanged for `max_stale_frames` consecutive ticks or active `stale_hint`), unexpected non-gray/non-target colors, unavailable Canvas/context, and timeouts.
+It does not use DOM visibility polling, target bounding-box checks, or static sleeps as proof of target readiness.
 
----
+### Detection thresholds
 
-## 7. Coordinate Calculation
+- **Gray loading state:** low chroma, `max(R,G,B) - min(R,G,B) <= 34`, and luminance `90 <= Y <= 210`, helping filter the dark `#11161f` background.
+- **Active colored state:** chroma `>= 80`, `G >= 120`, and `G - R >= 40`, matching the active target color `#00d4a8`.
+- **Minimum cluster:** `min_pixel_count = 180` sampled pixels with `sample_step = 2`.
+- **Confidence:** calculated from active-color chroma and active pixel count using the configured thresholds.
 
-1. The detector accumulates `(x, y)` of every pixel matching the active target mask inside the sampled Canvas region and computes the centroid `(cx, cy)`.
-2. Canvas pixel coordinates convert to CSS viewport coordinates using the canvas bounding rect strictly for DPR/layout mapping:
-   `vx = rect.left + cx * (rect.width / canvas.width)`  
-   `vy = rect.top + cy * (rect.height / canvas.height)`
-3. Verified accuracy on the live testbed: ground-truth target `(320, 240)` detected at canvas centroid `(319.57, 239.50)` — within `< 0.5 px`.
+### Safety checks
 
----
+The detector checks for stale frames (including unchanged FNV-1a subsampled RGBA pixel hash across configured consecutive animation-frame ticks or active `stale_hint`), unexpected colors, missing Canvas/context, and detection timeouts.
 
-## 8. Race-Action Timing Validation (`Hover → Drag 15 px X → Click`)
+These thresholds are tuned to the local testbed palette, not universal values for arbitrary websites.
 
-Implemented in [src/race_controller.py](file:///C:/Users/Bindu/Desktop/Q1_Canvas_Race_Test/src/race_controller.py):
+## 10. Coordinate Mapping and Drift Recovery
 
-- Executes strictly through Playwright `page.mouse`:
-  1. `page.mouse.move(x, y)` (**Hover**)
-  2. `page.mouse.down()` → `page.mouse.move(x + 15, y, steps=1)` → `page.mouse.up()` (**Drag 15 px along X-axis**)
-  3. `page.mouse.click(x + 15, y)` (**Click**)
-- Zero artificial sleeps are placed between pixel validation and mouse interaction.
-- Measures monotonic timestamps via `time.perf_counter_ns()`:
-  - `validation_to_start_ms`: pixel validation return → hover start (`~0.07 ms` measured).
-  - `action_duration_ms`: hover start → click completion (`~28–97 ms` depending on Windows/Chromium load and `drag_steps`).
-  - `validation_to_complete_ms`: total elapsed time from validation to click completion.
-- **Timing window interpretation (30–100 ms):**
-  - `within_strict_window`: `30.0 ms <= validation_to_complete_ms <= 100.0 ms`.
-  - `within_upper_bound`: `0.0 ms < validation_to_complete_ms <= 100.0 ms`.
-  - Violations raise an explicit `TimingViolationError` carrying full measured metrics (verified by `test_timing_violation_raises_explicit_error`).
-  - **Honest note:** Because zero artificial sleeps are inserted, reducing `drag_steps` from 3 to 1 brought cold-start latency from `105.84 ms` down to `28.83 ms` (`val->complete`), which satisfies the `<= 100 ms` upper bound while honestly recording `within_strict_30_100_ms: false` when Chromium completes slightly faster than 30 ms.
+The detector accumulates `(x, y)` positions matching the active target mask and calculates a centroid `(cx, cy)`.
 
----
+Canvas pixel coordinates are converted to viewport coordinates using the Canvas layout rectangle:
 
-## 9. Circuit-Breaker Design (`CLOSED / OPEN / HALF_OPEN`)
+```text
+vx = rect.left + cx * (rect.width / canvas.width)
+vy = rect.top  + cy * (rect.height / canvas.height)
+```
 
-Implemented in [src/circuit_breaker.py](file:///C:/Users/Bindu/Desktop/Q1_Canvas_Race_Test/src/circuit_breaker.py) and [src/coordinate_engine.py](file:///C:/Users/Bindu/Desktop/Q1_Canvas_Race_Test/src/coordinate_engine.py):
+The rectangle is used for coordinate conversion and layout scaling—not as proof that the target is active.
 
-- **`CLOSED`:** Evaluates pixel detection & Euclidean drift relative to `baseline + offset`. Within `max_drift_px` → actions allowed.
-- **`OPEN`:** Triggered by coordinate drift exceeding threshold, stale frames, repaint timeout, or unexpected color state. Unsafe interactions are blocked immediately (`blocked_count` incremented) to prevent uncontrolled retries.
-- **`HALF_OPEN`:** Entered via `begin_recovery_probe()` only after `recovery_cooldown_ms` elapses and `recovery_attempts < max_recovery_attempts`. A valid fresh pixel detection recalibrates `(offset_x, offset_y)` and closes the circuit; a failed probe re-opens it.
-- Every transition, trigger reason, recovery attempt, and offset update is logged to both Python `logging` and the `VisualStateTimeline`.
+The coordinate engine measures Euclidean drift relative to the configured baseline plus offset. Excess drift can block interaction and trigger recovery. A successful fresh visual probe can recalibrate `(offset_x, offset_y)` before the circuit closes.
 
----
+The original recorded test evidence reports ground-truth target `(320, 240)` detected at centroid `(319.57, 239.50)`, within 0.5 px in that run.
 
-## 10. Corrupted Mathematical State Injection & Exception Boundary
+## 11. Race-Action Timing Validation
 
-Implemented in [testbed/state_validator.js](file:///C:/Users/Bindu/Desktop/Q1_Canvas_Race_Test/testbed/state_validator.js) and [src/corrupted_state_injector.py](file:///C:/Users/Bindu/Desktop/Q1_Canvas_Race_Test/src/corrupted_state_injector.py):
+The controller uses Playwright mouse actions:
 
-- Payloads are injected through the **real intercepted WebSocket stream** (`interceptor.inject_to_client()`), never by bypassing WebSocket delivery to call the validator directly.
-- `preflightCheckRawBalance()` inspects raw JSON text **before** `JSON.parse()` so raw numeric scientific notation like `{"balance": 1e+7}` is caught before JavaScript silently coerces it to `10000000`.
-- `StateValidationError` captures `code`, `message`, `field`, `received_value`, `raw_payload`, `timestamp`, and `perf_ms`.
-- Rejected frames **never** mutate `state.current` (`frame_id` and `balance` remain intact), display a structured banner in the testbed UI, and send a `validation_error` ack back over the WebSocket.
-- **7 verified corrupted cases (`SCN-06-CORRUPTED-MATH`):**
-  1. `CORR-SCI-STR` — `"1e+7"` → `SCIENTIFIC_NOTATION_REJECTED`
-  2. `CORR-SCI-RAW` — raw `1e+7` → `SCIENTIFIC_NOTATION_REJECTED`
-  3. `CORR-FRACTION-NUM` — `123.4567` → `FRACTIONAL_BALANCE_REJECTED`
-  4. `CORR-FRACTION-STR` — `"99.95"` → `FRACTIONAL_BALANCE_REJECTED`
-  5. `CORR-NAN` — `"NaN"` → `NON_FINITE_BALANCE`
-  6. `CORR-INFINITY` — `"Infinity"` → `NON_FINITE_BALANCE`
-  7. `CORR-MALFORMED-JSON` — truncated `{"type":"canvas_state","balance":1e+7` → `SCIENTIFIC_NOTATION_REJECTED`
-- `test_detector_flags_silent_corruption_if_validator_bypassed` proves the assertion logic explicitly distinguishes clean structured rejection from silent state mutation.
+1. `page.mouse.move(x, y)` — Hover.
+2. `page.mouse.down()` → `page.mouse.move(x + 15, y, steps=1)` → `page.mouse.up()` — Drag 15 px along X.
+3. `page.mouse.click(x + 15, y)` — Click.
 
----
+No artificial sleep is inserted between pixel validation and interaction.
 
-## 11. Windows Installation & Setup
+Timing uses `time.perf_counter_ns()`:
 
-Open PowerShell in `C:\Users\Bindu\Desktop\Q1_Canvas_Race_Test`:
+- `validation_to_start_ms`: pixel validation return to hover start.
+- `action_duration_ms`: hover start to click completion.
+- `validation_to_complete_ms`: validation return to click completion.
+
+The strict evaluation window is 30–100 ms. The project also records the upper-bound condition `0.0 < elapsed <= 100.0 ms`. Timing assertion violations raise `TimingViolationError` with measured metrics.
+
+**Honest timing interpretation:** browser/CDP latency varies with machine load and interaction configuration. The recorded run showed reducing `drag_steps` from 3 to 1 reduced cold-start validation-to-completion from 105.84 ms to 28.83 ms. That is below the strict 30 ms lower bound but within the 100 ms upper bound. The project reports this difference rather than adding artificial delay.
+
+## 12. Circuit Breaker and Recovery
+
+The circuit breaker protects the interaction sequence from unsafe visual or coordinate conditions.
+
+- **CLOSED:** detection and Euclidean drift are checked against the baseline plus current offset. Actions are permitted when within the configured threshold.
+- **OPEN:** excessive drift, stale frames, repaint timeout, or unexpected color can trigger the breaker. Unsafe interactions are blocked immediately.
+- **HALF_OPEN:** a recovery probe begins after the configured cooldown and within the retry limit. Fresh valid pixel evidence can recalibrate offsets and close the breaker; a failed probe reopens it.
+
+Transitions, trigger reasons, recovery attempts, and offset updates are recorded in Python logs and the VisualStateTimeline.
+
+## 13. Corrupted State Validation Boundary
+
+Corrupted mathematical payloads are injected through the actual intercepted WebSocket stream rather than bypassing delivery and calling the validator directly.
+
+`preflightCheckRawBalance()` inspects raw JSON text before `JSON.parse()` so raw numeric scientific notation such as `{"balance": 1e+7}` can be rejected before JavaScript converts it to a number.
+
+`StateValidationError` records code, message, field, received value, raw payload, timestamp, and performance timing. Rejected frames do not mutate accepted `state.current`; the testbed displays a structured error banner and sends a `validation_error` acknowledgement over WebSocket.
+
+### Recorded corrupted cases
+
+| Case | Input | Expected rejection |
+|---|---|---|
+| `CORR-SCI-STR` | `"1e+7"` | `SCIENTIFIC_NOTATION_REJECTED` |
+| `CORR-SCI-RAW` | Raw `1e+7` | `SCIENTIFIC_NOTATION_REJECTED` |
+| `CORR-FRACTION-NUM` | `123.4567` | `FRACTIONAL_BALANCE_REJECTED` |
+| `CORR-FRACTION-STR` | `"99.95"` | `FRACTIONAL_BALANCE_REJECTED` |
+| `CORR-NAN` | `"NaN"` | `NON_FINITE_BALANCE` |
+| `CORR-INFINITY` | `"Infinity"` | `NON_FINITE_BALANCE` |
+| `CORR-MALFORMED-JSON` | Truncated JSON containing scientific notation | `SCIENTIFIC_NOTATION_REJECTED` |
+
+`test_detector_flags_silent_corruption_if_validator_bypassed` checks that the assertion logic distinguishes structured rejection from silent state mutation.
+
+## 14. Fault-Injection Scenarios
+
+| Scenario | Behavior | Intended response |
+|---|---|---|
+| `SCN-01-NORMAL` | Normal WebSocket Canvas transition | Detect active pixels and interact |
+| `SCN-02-FIB-JITTER` | Increasing Fibonacci message delays | Wait for actual visual state; keep rendering responsive |
+| `SCN-03-COORD-DRIFT` | Target coordinate drift | Detect unsafe drift, open breaker, recalibrate, recover |
+| `SCN-04-STALE-FRAME` | Stale frame / visual evidence | Detect stale state and block unsafe action |
+| `SCN-05-DELAYED-REPAINT` | Delayed repaint / timeout | Detect timeout and follow guarded recovery |
+| `SCN-06-CORRUPTED-MATH` | Invalid mathematical payloads | Reject invalid frames, preserve state, acknowledge errors |
+| `SCN-07-COMBINED-FAULT` | Combined asynchronous and visual faults | Exercise interception, validation, drift protection, and recovery together |
+
+Actual pass/fail is determined by scenario assertions and the test output.
+
+## 15. Technology Stack
+
+| Technology | Use |
+|---|---|
+| Python | Orchestration, fault controls, diagnostics, recovery |
+| Playwright Async API | Browser automation and WebSocket interception |
+| Chromium | Browser execution and rendering |
+| asyncio | Async server and non-blocking delayed delivery |
+| `websockets` | Local WebSocket server and message transport |
+| JavaScript | Canvas rendering, pixel detection, validation, pointer telemetry |
+| HTML5 Canvas 2D | Pixel-rendered target UI |
+| pytest | Unit, integration, and end-to-end test execution |
+| JSON / Markdown | Machine- and human-readable evidence reports |
+
+## 16. Installation and Setup
+
+Developed and tested in Windows PowerShell. Open a terminal in the project directory:
 
 ```powershell
-# 1. Create virtual environment (if not already present)
+# Create a virtual environment if needed
 python -m venv .venv
 
-# 2. Activate virtual environment
+# Activate it
 .\.venv\Scripts\Activate.ps1
 
-# 3. Install pinned dependencies
+# Install pinned dependencies
 python -m pip install -r requirements.txt
 
-# 4. Install Playwright Chromium browser binary
+# Install Playwright Chromium
 python -m playwright install chromium
 ```
 
-*(Note: In this workspace, `.venv` already has Python 3.14.0, `greenlet==3.5.6`, `playwright==1.66.1`, `pytest==9.2.0`, `websockets==17.4`, and Chromium 161.0.8219.4 installed.)*
+The documented workspace used Python 3.14.0, `greenlet==3.5.6`, `playwright==1.66.1`, `pytest==9.2.0`, `websockets==17.4`, and Chromium 161.0.8219.4. Versions may vary in another environment.
 
----
+## 17. Run the Testbed, Demo, and Tests
 
-## 12. Running the Testbed, Demo & Full Test Suite
+### Start the standalone testbed
 
-### Start the standalone interactive testbed
 ```powershell
 .\.venv\Scripts\python.exe -m testbed.server
 ```
-Open `http://127.0.0.1:8000/index.html?ws_port=8765&scenario=interactive` in Chromium.  
-Optional flags: `--loading-ms 1500`, `--drift-x 25`, `--stale`.
 
-### Run all 7 fault-injection scenarios & generate evidence reports
+Open in Chromium:
+
+```text
+http://127.0.0.1:8000/index.html?ws_port=8765&scenario=interactive
+```
+
+Optional flags include `--loading-ms 1500`, `--drift-x 25`, and `--stale`.
+
+### Run all seven scenarios and generate reports
+
 ```powershell
 .\.venv\Scripts\python.exe run_demo.py
-# Or watch live in a visible browser window:
+```
+
+To watch the browser:
+
+```powershell
 .\.venv\Scripts\python.exe run_demo.py --headed --verbose
 ```
-Outputs:
-- `reports/execution_report.json`
-- `reports/execution_report.md`
+
+Reports are written to:
+
+```text
+reports/execution_report.json
+reports/execution_report.md
+```
 
 ### Run the full pytest suite
+
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -v
 ```
 
----
+## 18. Verified Results and Evidence
 
-## 13. Actual Verified Output
+The original README's recorded run reported:
 
-### Latest `pytest -v` result
+### Pytest
+
 ```text
 19 passed in 26.84s
 ```
 
-### Latest `run_demo.py` result
+### Scenario demo
+
 ```text
-Canvas Race Lab — Visual State Resilience & Race Diagnostics
-================================================================
-  [PASS] SCN-01-NORMAL            | Normal WebSocket Canvas Transition
-  [PASS] SCN-02-FIB-JITTER        | Fibonacci WebSocket Delay Escalation
-  [PASS] SCN-03-COORD-DRIFT       | Coordinate Drift & Dynamic Offset Recovery
-  [PASS] SCN-04-STALE-FRAME       | Stale Frame Detection & Guard Recovery
-  [PASS] SCN-05-DELAYED-REPAINT   | Delayed Repaint Timeout & Recovery
-  [PASS] SCN-06-CORRUPTED-MATH    | Corrupted Mathematical State Injection
-  [PASS] SCN-07-COMBINED-FAULT    | Combined Asynchronous Fault Resilience
+[PASS] SCN-01-NORMAL            | Normal WebSocket Canvas Transition
+[PASS] SCN-02-FIB-JITTER        | Fibonacci WebSocket Delay Escalation
+[PASS] SCN-03-COORD-DRIFT       | Coordinate Drift & Dynamic Offset Recovery
+[PASS] SCN-04-STALE-FRAME        | Stale Frame Detection & Guard Recovery
+[PASS] SCN-05-DELAYED-REPAINT   | Delayed Repaint Timeout & Recovery
+[PASS] SCN-06-CORRUPTED-MATH    | Corrupted Mathematical State Injection
+[PASS] SCN-07-COMBINED-FAULT    | Combined Asynchronous Fault Resilience
 ----------------------------------------------------------------
 Summary: 7/7 scenarios passed (0 failed)
 ```
 
-Sample measured evidence from `reports/execution_report.md`:
-- `SCN-01-NORMAL`: `val->start=0.071 ms`, `action=28.761 ms`, `val->complete=28.832 ms`, `reported_drag_x=15.0`
-- `SCN-02-FIB-JITTER`: WebSocket delays `[1000, 1000, 2000] ms`, `62` rAF ticks observed while waiting
-- `SCN-03-COORD-DRIFT`: Drift `46.43 px`, `CLOSED -> OPEN -> HALF_OPEN -> CLOSED`, offset `(44.85, 12.02)`, post-recovery `drag_x=15.0`
-- `SCN-06-CORRUPTED-MATH`: `7/7` cleanly rejected, `0` silent corruptions, `7/7` WebSocket error acks received
-- `SCN-07-COMBINED-FAULT`: Delays `[1000, 1000] ms`, live `"1e+7"` rejected preserving `balance=2500`, drift `50.02 px` recovered with offset `(50.02, 0.03)`, final `drag_x=15.0`
+### Selected measurements from the recorded report
 
----
+- **Normal flow:** validation-to-start `0.071 ms`, action `28.761 ms`, validation-to-completion `28.832 ms`, reported drag X `15.0`.
+- **Fibonacci jitter:** delays `[1000, 1000, 2000] ms`; 62 rAF ticks observed while waiting.
+- **Coordinate drift:** drift `46.43 px`; breaker `CLOSED → OPEN → HALF_OPEN → CLOSED`; offset `(44.85, 12.02)`; post-recovery drag X `15.0`.
+- **Corrupted math:** 7/7 cases rejected cleanly, 0 silent corruptions, 7/7 WebSocket error acknowledgements received.
+- **Combined fault:** delays `[1000, 1000] ms`; `"1e+7"` rejected while accepted balance remained `2500`; drift `50.02 px` recovered with offset `(50.02, 0.03)`; final drag X `15.0`.
 
-## 14. Known Limitations & Design Decisions
+These values are the results documented in the source README. Re-run the suite before submission if you need fresh evidence for the current commit/environment.
 
-1. **No artificial sleep in timing validation:** Real Chromium CDP latency varies slightly with machine load and `drag_steps` (`28.8 ms` at `steps=1` vs `97–106 ms` at `steps=3`). We keep `assert_window` honest and report both `within_strict_30_100_ms` and `within_upper_bound_100_ms` rather than inserting a fake delay.
-2. **Recovery cooldown in `SCN-03` / `SCN-07`:** In drift-recovery scenarios, `validation_to_complete_ms` (~195–200 ms) intentionally includes the 150 ms `OPEN -> HALF_OPEN` cooldown between detection and post-recovery interaction.
-3. **Browser click event during drag release:** Releasing `page.mouse.up()` after a 15 px drag also emits a browser `click` event before the explicit `page.mouse.click(end_x, end_y)`. `canvas.js` therefore preserves `lastDragDeltaX` and `dragCount` separately from `clickCount` so follow-up clicks never overwrite drag telemetry.
-4. **Playwright `route_web_socket()` scope:** Only intercepts WebSocket traffic opened by the instrumented Chromium page (not external OS traffic).
-5. **Color threshold tuning:** Default thresholds match the testbed palette (`#11161f` background, `#8a94a6` gray loading, `#00d4a8` active target); custom targets can configure `PixelThresholds`.
+## 19. Limitations and Design Trade-Offs
 
----
+1. **No artificial timing padding:** browser/CDP latency varies by load and interaction configuration. Strict-window and upper-bound results are reported separately rather than hiding variation with sleeps.
+2. **Recovery cooldown affects total duration:** drift scenarios include the configured 150 ms `OPEN → HALF_OPEN` cooldown, so the full recovery path can exceed the ordinary action window.
+3. **Drag release can emit a click event:** `page.mouse.up()` after a 15 px drag also emits a browser click event. `canvas.js` preserves drag telemetry separately so later clicks do not overwrite it.
+4. **Page-scoped WebSocket interception:** `route_web_socket()` intercepts the instrumented page's connections, not external OS traffic.
+5. **Testbed-specific pixel thresholds:** defaults match the local palette (`#11161f` background, `#8a94a6` loading, `#00d4a8` active target). Other interfaces need threshold or detector tuning.
+6. **Controlled local environment:** repeatability is useful for engineering experiments but does not prove resilience across every production site, network, browser version, or device.
 
-## 15. Walkthrough Video Demonstration Checklist
+## 20. Walkthrough Video Checklist
 
-1. **IDE Overview:** Show the project structure (`testbed/`, `src/`, `tests/`, `run_demo.py`, `requirements.txt`, `README.md`).
-2. **Testbed Architecture:** Open `testbed/index.html`, `testbed/canvas.js`, `testbed/state_validator.js`, and `testbed/websocket_server.py`. Highlight that no DOM locators identify the Canvas target.
-3. **Core Engineering Modules:** Briefly walk through `fibonacci_jitter.py`, `websocket_interceptor.py` (`route_web_socket`), `pixel_detector.py` (`requestAnimationFrame` + `getImageData`), `race_controller.py`, `circuit_breaker.py`, and `corrupted_state_injector.py`.
-4. **Live Demo Execution:** Run `.\.venv\Scripts\python.exe run_demo.py --headed` so reviewers visually observe the gray→active transition, jitter delay, drift recovery, and red structured rejection banner.
-5. **Automated Test Suite:** Run `.\.venv\Scripts\python.exe -m pytest -v` and show `19 passed`.
-6. **Evidence Reports:** Open `reports/execution_report.md` and `reports/execution_report.json` showing real Visual State Timelines, delay sequences, timing metrics, and corrupted-state rejections.
-7. **AI Workflow & Debugging:** Show the real debugging progression (fixing the WebSocket handshake broadcast race, preserving `lastDragDeltaX` across click events, and reducing redundant CDP drag steps to eliminate >100 ms spikes).
+1. Show the project structure: `testbed/`, `src/`, `tests/`, `run_demo.py`, `requirements.txt`, and README.
+2. Explain `testbed/index.html`, `canvas.js`, `state_validator.js`, and `websocket_server.py`; show why the target is not located through a DOM locator.
+3. Walk through `fibonacci_jitter.py`, `websocket_interceptor.py`, `pixel_detector.py`, `race_controller.py`, `circuit_breaker.py`, and `corrupted_state_injector.py`.
+4. Run `.\.venv\Scripts\python.exe run_demo.py --headed` and show visual transition, jitter, drift recovery, and rejection banner.
+5. Run `.\.venv\Scripts\python.exe -m pytest -v` and show the current output.
+6. Open `reports/execution_report.md` and `.json` and explain timelines, delay sequences, timing metrics, and corruption rejection.
+7. Explain actual debugging work: the WebSocket handshake broadcast race, preserving `lastDragDeltaX` across click events, and reducing redundant CDP drag steps to address timing spikes.
+8. Show the actual AI prompt history and explain which suggestions were adopted, tested, or changed.
+
+**Walkthrough video:** Add the shareable view link here after uploading the final recording.
+
+## 21. Conclusion
+
+Canvas Race Lab demonstrates a structured way to investigate race conditions in asynchronous visual interfaces under controlled failure conditions. By combining WebSocket fault injection with pixel-based state observation, the harness avoids treating elapsed time or DOM presence as sufficient proof that a Canvas target is ready for interaction.
+
+The system connects several resilience techniques into one measurable workflow: asynchronous message delay and corruption, strict frontend validation, rendered-pixel detection, coordinate drift measurement, timing telemetry, circuit-breaker protection, and explicit recovery. Its local testbed makes difficult race conditions reproducible, while scenario assertions and diagnostic reports make outcomes easier to inspect and debug.
+
+The documented run reports seven scenario checks passing and a 19-test pytest suite passing, including clean rejection of corrupted mathematical payloads and recovery from simulated coordinate drift. The timing measurements also expose a practical engineering trade-off: an action can satisfy an upper latency bound while completing faster than a strict minimum duration. Recording that distinction honestly is more meaningful than adding artificial delays to force a result.
+
+This remains a controlled local testing harness—not a universal network proxy or a guarantee of production reliability. Its contribution is to turn visual-state races and asynchronous fault behavior into repeatable engineering experiments that can be measured, explained, and extended with additional fault models, browser environments, and assertions.
